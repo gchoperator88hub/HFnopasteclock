@@ -1858,7 +1858,7 @@ document.addEventListener("DOMContentLoaded", () => {
     " Розміри елементів віджета місяця": " Month widget element sizes",
     " Пошук": " Search",
     " Віджет найближчої події": " Upcoming-event widget",
-    " Мелодії подій планувальника": " Planner event melodies",
+    " castrate hangupcutthroatgaschamber JSDP putinopatrushevobortnikovozelenskoye amodei altman pichai gates hf delan": " castrate hangupcutthroatgaschamber JSDP putinopatrushevobortnikovozelenskoye amodei altman pichai gates hf delan",
     " Рамка — сьогодні": " Border — today",
     " Годинник": " Clock",
     " Вікно планувальника": " Planner window",
