@@ -1,5 +1,7 @@
 name: Build APK
 
+
+
 on:
   push:
   workflow_dispatch:
@@ -30,6 +32,95 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Phone photo upload fix (table / clock background photos)
+        run: |
+          cat > td-photo-fix.py <<'PY'
+          # Makes photo upload (table / clock background) robust on Android Chromium (phone WebView, Bravis Crosswalk).
+          # It replaces ONLY the function shrinkPhotoFromFile(file, maxSide) in the app source; everything else stays as it is.
+          import re, sys, pathlib
+
+          NEW = """function shrinkPhotoFromFile(file, maxSide) {
+              window.tdPhotoFix2 = 'v2';
+              /* A photo picked on an Android device can be unreadable by the usual way (content:// file), or its decoding can hang.
+                 Methods are tried one after another; the last error text is shown if all of them fail. */
+              const limit = (p, ms, what) => new Promise((res, rej) => {
+                const t = setTimeout(() => rej(new Error(what + ' took too long')), ms);
+                p.then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); });
+              });
+              const readBuf = (f) => f.arrayBuffer ? f.arrayBuffer() : new Promise((res, rej) => {
+                const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error || new Error('read error')); r.readAsArrayBuffer(f);
+              });
+              const readUrl = (f) => new Promise((res, rej) => {
+                const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error || new Error('read error')); r.readAsDataURL(f);
+              });
+              const shrink = (blob) => new Promise((resolve, reject) => {
+                const objUrl = URL.createObjectURL(blob);
+                const img = new Image();
+                const end = (fn, v) => { try { URL.revokeObjectURL(objUrl); } catch (_) {} fn(v); };
+                img.onload = () => {
+                  try {
+                    const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+                    const c = document.createElement('canvas');
+                    c.width = Math.max(1, Math.round(img.width * scale));
+                    c.height = Math.max(1, Math.round(img.height * scale));
+                    const ctx = c.getContext('2d');
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, c.width, c.height);
+                    ctx.drawImage(img, 0, 0, c.width, c.height);
+                    end(resolve, c.toDataURL('image/jpeg', 0.78));
+                  } catch (err) { end(reject, err); }
+                };
+                img.onerror = () => end(reject, new Error('Image decode failed'));
+                img.src = objUrl;
+              });
+              return (async () => {
+                const why = [];
+                let copied = null;
+                try {                                                   // 1) copy the picked file into memory first
+                  const buf = await limit(readBuf(file), 15000, 'reading the photo');
+                  if (!buf || !buf.byteLength) throw new Error('empty file');
+                  copied = new Blob([buf], { type: file.type || 'image/jpeg' });
+                } catch (e) { why.push('copy: ' + ((e && e.message) || e)); }
+                try {                                                   // 2) decode + shrink (the copy if there is one, else the original file)
+                  return await limit(shrink(copied || file), 20000, 'decoding the photo');
+                } catch (e) { why.push('decode: ' + ((e && e.message) || e)); }
+                try {                                                   // 3) no decoding: use the picture itself (only when it is not huge)
+                  const d = await limit(readUrl(file), 15000, 'reading the photo');
+                  if (typeof d === 'string' && d.length > 100 && d.length < 3500000) return d.replace(/^data:[^;,]*/, 'data:' + (file.type || 'image/jpeg'));
+                  why.push('direct: photo is too big to use without resizing');
+                } catch (e) { why.push('direct: ' + ((e && e.message) || e)); }
+                throw new Error(why.join(' | '));
+              })();
+            }
+
+          """
+
+          PAT = re.compile(r"function shrinkPhotoFromFile\(file, maxSide\) \{[\s\S]*?(?=function applyPhoto\()")
+          root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else '.')
+          done, already = [], []
+          for p in root.rglob('*.js'):
+              if any(x.startswith('dist') or x in ('node_modules', 'android', 'build', '.git') for x in p.parts):
+                  continue
+              try:
+                  s = open(p, encoding='utf-8', newline='').read()
+              except Exception:
+                  continue
+              if 'function shrinkPhotoFromFile' not in s:
+                  continue
+              if 'tdPhotoFix2' in s:
+                  already.append(str(p)); continue
+              new = NEW.replace('\n', '\r\n') if '\r\n' in s else NEW
+              s2, n = PAT.subn(lambda m: new, s, count=1)
+              if n:
+                  open(p, 'w', encoding='utf-8', newline='').write(s2); done.append(str(p))
+              else:
+                  print('::warning::shrinkPhotoFromFile found in ' + str(p) + ' but could not be replaced - photo fix NOT applied there')
+          print('photo fix applied to:', done or '-', '| already applied:', already or '-')
+          if not done and not already:
+              print('::warning::photo fix was NOT applied (function shrinkPhotoFromFile not found under ' + str(root) + ')')
+          PY
+          python3 td-photo-fix.py .
+
       - name: Install Plugins & Build Web
         run: |
           rm -rf android capacitor.config.ts capacitor.config.json
@@ -44,6 +135,10 @@ jobs:
           echo '{"appId":"com.gchgch.clock","appName":"Clock","webDir":"dist","android":{"zoomEnabled":true}}' > capacitor.config.json
 
           npx cap add android
+
+      - name: Check the photo fix is inside the build
+        run: |
+          if grep -rl tdPhotoFix2 dist > /dev/null; then echo "photo fix is in dist"; else echo "::warning::photo fix is NOT in dist (src/app.js has no function shrinkPhotoFromFile?)"; fi
 
       - name: Configure Android Permissions, SDK & Versioning
         run: |
