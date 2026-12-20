@@ -36,7 +36,8 @@ jobs:
           # td-patch.py - build-time patch of the app source (CI working copy only; your repository is not changed).
           #   --photos    : table / clock background photo upload for Android Chromium (phone WebView, Bravis):
           #                 (1) robust shrinkPhotoFromFile, (2) photo inputs keep an image filter instead of "any file"
-          #   --melodies  : replaces the built-in melodies block by the version with the per-device sound check
+          #   --melodies  : replaces the built-in melodies block (no hidden test sounds, released players, error fallback, status line)
+          #   --alarm     : alarms also ring when the clock timer missed the exact second 00 (slow devices): app.js + index.html
           import re, sys, pathlib
 
           PHOTO_FN = """function shrinkPhotoFromFile(file, maxSide) {
@@ -260,7 +261,7 @@ jobs:
             function watch(el) {
               if (el.__tdW) return;
               el.__tdW = 1;
-              el.addEventListener('playing', () => { el.__tdTry = 0; say('\u2713 ' + schemeText()); });
+              el.addEventListener('playing', () => { el.__tdTry = 0; say('\u2713 ' + (el.__tdSlot || 'preview') + ' ' + schemeText()); });
               el.addEventListener('error', () => {
                 if (!el.__tdMel || !el.__tdId) return;
                 const was = el.__tdWant;
@@ -303,12 +304,14 @@ jobs:
             const Aud = window.HTMLAudioElement || HTMLMediaElement;
             const nativePlay = Aud.prototype.play;
             const prevPlay = nativePlay;                                      // the app's own wrapper (or the native one)
+            const hms = () => { const d = new Date(); return [d.getHours(), d.getMinutes(), d.getSeconds()].map((v) => (v < 10 ? '0' : '') + v).join(':'); };
             Aud.prototype.play = function () {
+              let slot = null;
               try {
-                const slot = slotOf(this);
+                slot = slotOf(this);
                 if (slot) {
                   clearTimeout(this.__tdRel);
-                  this.__tdWant = true;
+                  this.__tdWant = true; this.__tdSlot = slot;
                   if (isOn(slot)) {
                     const id = melId(slot), u = melodyUrl(id);
                     this.__tdId = id; watch(this);
@@ -320,7 +323,14 @@ jobs:
                   }
                 }
               } catch (e) {}
-              return prevPlay.apply(this, arguments);
+              const pr = prevPlay.apply(this, arguments);
+              try {
+                if (slot) {
+                  say('\u25B6 ' + slot + ' ' + hms());                      // the device really asked this player to start (shows that the alarm / event reached the sound)
+                  if (pr && pr.catch) pr.catch((e) => { if (e && e.name !== 'AbortError') say('\u26A0 ' + slot + ' ' + (e.name || 'error')); });
+                }
+              } catch (e) {}
+              return pr;
             };
 
             // ---------- preview (4 seconds): ONE player, emptied after every use ----------
@@ -400,17 +410,28 @@ jobs:
           MEL_START = '/* ===== BLOCK: 7 BUILT-IN MELODIES'
           MEL_END_RE = re.compile(r"\[400, 1500, 4000\]\.forEach\(\(ms\) => setTimeout\(scan, ms\)\);\s*\}\)\(\);")
 
+          ALARM_FIXES = [
+              # All alarms were tested only in the ONE tick of the clock timer that shows second 00. On a slow / busy old device the 1-second timer
+              # often skips that second, the alarm of that minute is then lost. The check is widened to the first 30 seconds of the minute;
+              # the "already rang in this minute" guards of the app stay as they are, so every alarm still rings once only.
+              (re.compile(r"\bs === 0 && ringKey !== lastRingKey\b"), "s < 30 && ringKey !== lastRingKey"),
+              (re.compile(r"\bcurS === 0 && curM !== lastM2\b"), "curS < 30 && curM !== lastM2"),
+              (re.compile(r"\bt\.getSeconds\(\) === 0 && t\.getMinutes\(\) !== lastM\b"), "t.getSeconds() < 30 && t.getMinutes() !== lastM"),
+          ]
+
           want_photos = '--photos' in sys.argv
           want_melodies = '--melodies' in sys.argv
+          want_alarm = '--alarm' in sys.argv
           root = pathlib.Path(next((a for a in sys.argv[1:] if not a.startswith('--')), '.'))
 
           def files():
-              for p in root.rglob('*.js'):
-                  if any(x.startswith('dist') or x in ('node_modules', 'android', 'build', '.git') for x in p.parts):
-                      continue
-                  yield p
+              for pat in ('*.js', '*.html'):
+                  for p in root.rglob(pat):
+                      if any(x.startswith('dist') or x in ('node_modules', 'android', 'build', '.git') for x in p.parts):
+                          continue
+                      yield p
 
-          report = {'photo function': [], 'photo accept': [], 'melodies': []}
+          report = {'photo function': [], 'photo accept': [], 'melodies': [], 'alarm timing': []}
           for p in files():
               try:
                   s = open(p, encoding='utf-8', newline='').read()
@@ -436,6 +457,10 @@ jobs:
                       report['melodies'].append(str(p))
                   else:
                       print('::warning::built-in melodies block found in ' + str(p) + ' but its end was not recognised - melodies NOT updated')
+              if want_alarm:
+                  for rx, to in ALARM_FIXES:
+                      s, n = rx.subn(to, s)
+                      if n: report['alarm timing'].append(str(p) + ' x' + str(n))
               if s != orig:
                   open(p, 'w', encoding='utf-8', newline='').write(s)
           for k, v in report.items():
@@ -443,7 +468,7 @@ jobs:
           if want_photos and not report['photo function'] and not any('tdPhotoFix2' in open(p, encoding='utf-8', errors='replace').read() for p in files() if True):
               print('::warning::photo fix was NOT applied (shrinkPhotoFromFile not found)')
           PY
-          python3 td-patch.py . --photos --melodies
+          python3 td-patch.py . --photos --melodies --alarm
 
       - name: Install Plugins & Build Web
         run: |
