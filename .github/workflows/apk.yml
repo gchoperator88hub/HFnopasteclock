@@ -169,8 +169,6 @@ jobs:
                            .map((x) => tone(N[x[0]], x[1], { dec: .1, h: MAR })).concat([rest(.4)]))
             ];
 
-            // The melody is built as a small WAV file in memory. Some engines (e.g. old Firefox on Android) refuse some ways of handing it over,
-            // so the device is asked once which of 4 ways works (blob/data address x 16-bit/8-bit) and the first working way is used and remembered.
             function wavBytes(f, bits) {                           // Float32 samples (22050 Hz) -> WAV file bytes; bits = 16, or 8 (8 kHz, for very old decoders)
               let s = f, rate = SR;
               if (bits === 8) {
@@ -203,7 +201,10 @@ jobs:
               return btoa(bin);
             };
             const SCHEMES = [{ via: 'blob', bits: 16 }, { via: 'data', bits: 16 }, { via: 'blob', bits: 8 }, { via: 'data', bits: 8 }];
-            let scheme = 0;                                        // index into SCHEMES (the saved / first working one)
+            const get = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+            const set = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+            // td-mel-scheme: the way of handing the melody over that last worked on THIS device (changed only after a real playback error)
+            let scheme = Math.max(0, Math.min(SCHEMES.length - 1, parseInt(get('td-mel-scheme'), 10) || 0));
             const bytesCache = {}, urlCache = {};
             const bytesOf = (id, bits) => bytesCache[id + ':' + bits] || (bytesCache[id + ':' + bits] = wavBytes(MEL[id - 1](), bits));
             function addressOf(u8, via) {
@@ -211,17 +212,22 @@ jobs:
               if (via === 'blob') { try { u = URL.createObjectURL(new Blob([u8], { type: 'audio/wav' })); } catch (e) { u = ''; } }
               return u || ('data:audio/wav;base64,' + b64(u8));
             }
-            const melodyUrl = (id) => {                            // made once per melody and way, only when needed
+            const melodyUrl = (id) => {
               const sc = SCHEMES[scheme], k = id + ':' + sc.via + sc.bits;
               return urlCache[k] || (urlCache[k] = addressOf(bytesOf(id, sc.bits), sc.via));
             };
+            const schemeText = () => SCHEMES[scheme].via + ' / ' + SCHEMES[scheme].bits + '-bit';
 
             // ---------- settings (kept in localStorage, one pair per sound) ----------
-            const get = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
-            const set = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
-            scheme = Math.max(0, Math.min(SCHEMES.length - 1, parseInt(get('td-mel-scheme'), 10) || 0));
             const isOn = (slot) => get('td-mel-on-' + slot) === '1';
             const melId = (slot) => Math.max(1, Math.min(MEL.length, parseInt(get('td-mel-id-' + slot), 10) || 1));
+
+            // ---------- small status line under every check box (what the device really did: helps to find the cause) ----------
+            const statusEls = [];
+            let lastMsg = '';
+            const say = (t) => { lastMsg = t; statusEls.forEach((el) => { el.textContent = t; }); };
+            const native = () => { try { return (window.TdBridge && window.TdBridge.mediaGesture) ? String(window.TdBridge.mediaGesture()) : ''; } catch (e) { return ''; } };
+            const errText = (el) => 'media error ' + ((el && el.error && el.error.code) || '?');
 
             // ---------- which sound is this audio element? ----------
             function slotOf(el) {
@@ -232,11 +238,46 @@ jobs:
               return (el.loop && !el.parentNode) ? 'ev' : null;      // the looping player of the event sound
             }
 
+            // ---------- release: an old tablet can keep only one or two audio outputs open. A paused player that still holds its source keeps one
+            // of them, so the NEXT melody stays silent ("plays once, then never"). Every player of ours is emptied shortly after it is paused. ----------
+            function emptyIt(el) { try { el.removeAttribute('src'); el.load(); } catch (e) {} }
+            const rawSet = (el, v) => { el.__tdRaw = 1; try { el.src = v; } finally { el.__tdRaw = 0; } };
+            const nativePause = HTMLMediaElement.prototype.pause;
+            HTMLMediaElement.prototype.pause = function () {
+              const r = nativePause.apply(this, arguments);
+              try {
+                this.__tdWant = false;
+                if (this.__tdMel) {
+                  const el = this;
+                  clearTimeout(el.__tdRel);
+                  el.__tdRel = setTimeout(() => { if (el.paused && el.__tdMel) { el.__tdMel = undefined; emptyIt(el); } }, 1200);
+                }
+              } catch (e) {}
+              return r;
+            };
+
+            // ---------- real playback error -> next way of handing the melody over (blob -> data address -> 8-bit), then play again ----------
+            function watch(el) {
+              if (el.__tdW) return;
+              el.__tdW = 1;
+              el.addEventListener('playing', () => { el.__tdTry = 0; say('\u2713 ' + schemeText()); });
+              el.addEventListener('error', () => {
+                if (!el.__tdMel || !el.__tdId) return;
+                const was = el.__tdWant;
+                el.__tdTry = (el.__tdTry || 0) + 1;
+                if (el.__tdTry >= SCHEMES.length) { say('\u26A0 ' + errText(el) + ' (' + schemeText() + ')'); return; }
+                scheme = (scheme + 1) % SCHEMES.length; set('td-mel-scheme', String(scheme));
+                const u = melodyUrl(el.__tdId);
+                el.__tdMel = u; rawSet(el, u);
+                say('\u26A0 ' + errText(el) + ' \u2192 ' + schemeText());
+                if (was) { try { const p = nativePlay.call(el); if (p && p.catch) p.catch(() => {}); } catch (e) {} }
+              });
+            }
+
             // ---------- the switch ----------
             // The app puts the uploaded mp3 into the player (player.src = ...) right before every play(). So the switch sits on that very
             // assignment: for a sound whose check box is ticked, whatever the app assigns is replaced by the chosen melody.
             // Unticked sounds are not touched at all: the app's own value goes through unchanged.
-            const rawSet = (el, v) => { el.__tdRaw = 1; try { el.src = v; } finally { el.__tdRaw = 0; } };
             const srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
             if (srcDesc && srcDesc.set && srcDesc.get) {
               Object.defineProperty(HTMLMediaElement.prototype, 'src', {
@@ -248,7 +289,8 @@ jobs:
                       const slot = slotOf(this);
                       if (slot) {
                         this.__tdOrig = v;                                   // what the app wanted to play
-                        if (isOn(slot)) { v = melodyUrl(melId(slot)); this.__tdMel = v; } else this.__tdMel = undefined;
+                        clearTimeout(this.__tdRel);
+                        if (isOn(slot)) { const id = melId(slot); v = melodyUrl(id); this.__tdMel = v; this.__tdId = id; watch(this); } else this.__tdMel = undefined;
                       }
                     }
                   } catch (e) {}
@@ -256,16 +298,23 @@ jobs:
                 }
               });
             }
-            // second safety: right before play() the source must match the check box (covers sounds that are not re-assigned every time)
+            // second safety: right before play() the source must match the check box (covers sounds that are not re-assigned every time,
+            // and sounds whose source was emptied by the release above)
             const Aud = window.HTMLAudioElement || HTMLMediaElement;
-            const prevPlay = Aud.prototype.play;                             // the app's own wrapper (or the native one)
+            const nativePlay = Aud.prototype.play;
+            const prevPlay = nativePlay;                                      // the app's own wrapper (or the native one)
             Aud.prototype.play = function () {
               try {
                 const slot = slotOf(this);
                 if (slot) {
+                  clearTimeout(this.__tdRel);
+                  this.__tdWant = true;
                   if (isOn(slot)) {
-                    const u = melodyUrl(melId(slot));
+                    const id = melId(slot), u = melodyUrl(id);
+                    this.__tdId = id; watch(this);
                     if (this.src !== u) { this.__tdMel = u; rawSet(this, u); }
+                  } else if (!this.getAttribute('src') && this.__tdOrig) {  // check box off and the source was emptied -> give the app's source back
+                    this.__tdMel = undefined; rawSet(this, this.__tdOrig);
                   } else if (this.__tdMel && this.src === this.__tdMel) {    // check box switched off -> give the app's source back
                     this.__tdMel = undefined; rawSet(this, this.__tdOrig || '');
                   }
@@ -274,49 +323,22 @@ jobs:
               return prevPlay.apply(this, arguments);
             };
 
-            // ---------- sound check: which way of handing the melody over works on THIS device ----------
-            let checkMsg = '';
-            const statusEls = [];                                  // small status lines under the check boxes
-            const say = (t) => { checkMsg = t; statusEls.forEach((el) => { el.textContent = t; }); };
-            function tryAddress(url, cb) {
-              const a = new Audio(); a.__tdPrev = true; a.preload = 'auto'; a.volume = 0;
-              let done = false, tm = 0;
-              const end = (r) => { if (done) return; done = true; clearTimeout(tm); try { a.pause(); } catch (e) {} cb(r); };
-              tm = setTimeout(() => end(null), 4000);              // no answer in time: treated as "probably fine"
-              a.addEventListener('error', () => end(false));
-              a.addEventListener('loadeddata', () => end(true));
-              a.addEventListener('canplay', () => end(true));
-              try {
-                a.src = url; a.load();
-                const p = a.play();
-                if (p && p.catch) p.catch((e) => { if (e && e.name === 'NotSupportedError') end(false); });
-              } catch (e) { end(false); }
+            // ---------- preview (4 seconds): ONE player, emptied after every use ----------
+            let pv = null, prevTimer = 0;
+            function stopPreview() {
+              clearTimeout(prevTimer);
+              if (pv) { try { nativePause.call(pv); } catch (e) {} pv.__tdWant = false; pv.__tdMel = undefined; emptyIt(pv); }
             }
-            function soundCheck() {
-              const order = SCHEMES.map((_, i) => i).sort((x, y) => (x === scheme ? -1 : y === scheme ? 1 : x - y));
-              let k = 0;
-              const next = () => {
-                if (k >= order.length) { say(EN ? '\u26A0 This device cannot play the built-in melodies' : '\u26A0 \u0426\u0435\u0439 \u043F\u0440\u0438\u0441\u0442\u0440\u0456\u0439 \u043D\u0435 \u0432\u0456\u0434\u0442\u0432\u043E\u0440\u044E\u0454 \u0432\u0431\u0443\u0434\u043E\u0432\u0430\u043D\u0456 \u043C\u0435\u043B\u043E\u0434\u0456\u0457'); return; }
-                const i = order[k++], sc = SCHEMES[i];
-                tryAddress(addressOf(wavBytes(new Float32Array(3300), sc.bits), sc.via), (ok) => {   // a silent test file
-                  if (ok === false) { next(); return; }
-                  scheme = i; set('td-mel-scheme', String(i));
-                  say('\u2713 ' + sc.via + ' / ' + sc.bits + '-bit');
-                });
-              };
-              next();
-            }
-            setTimeout(soundCheck, 800);
-
-            // ---------- preview (4 seconds) ----------
-            let prev = null, prevTimer = 0;
-            function stopPreview() { clearTimeout(prevTimer); if (prev) { try { prev.pause(); } catch (e) {} prev = null; } }
             function preview(id) {
               stopPreview();
-              prev = new Audio(); prev.__tdPrev = true; prev.src = melodyUrl(id);
+              if (!pv) { pv = new Audio(); pv.__tdPrev = true; pv.preload = 'auto'; watch(pv); }
               const v = document.getElementById('alarm-vol'), n = parseInt(v && v.value, 10);
-              prev.volume = Math.max(0, Math.min(1, (isNaN(n) ? 35 : n) / 100));
-              const pr = prev.play(); if (pr && pr.catch) pr.catch((e) => { if (e && e.name !== 'AbortError') say('\u26A0 ' + (e.name || 'error')); });
+              pv.volume = Math.max(0, Math.min(1, (isNaN(n) ? 35 : n) / 100));
+              pv.__tdTry = 0; pv.__tdId = id;
+              const u = melodyUrl(id);
+              pv.__tdMel = u; rawSet(pv, u); pv.__tdWant = true;
+              let pr; try { pr = nativePlay.call(pv); } catch (e) { say('\u26A0 ' + (e && e.name || 'error')); }
+              if (pr && pr.catch) pr.catch((e) => { if (e && e.name !== 'AbortError') say('\u26A0 ' + (e.name || 'error') + (pv ? ' / ' + errText(pv) : '')); });
               prevTimer = setTimeout(stopPreview, 4000);
             }
 
@@ -335,7 +357,9 @@ jobs:
                 'style="width:70%;padding:4px;font-size:13px;box-sizing:border-box;"></select>' +
                 '<button type="button" class="td-mel-play" style="width:26%;margin-left:3%;padding:4px 0;font-size:13px;cursor:pointer;">\u25B6</button></div>' +
                 '<div class="td-mel-msg" style="font-size:11px;color:#888;margin-top:3px;"></div>';
-              const msgEl = box.querySelector('.td-mel-msg'); msgEl.textContent = checkMsg; statusEls.push(msgEl);
+              const msgEl = box.querySelector('.td-mel-msg');
+              msgEl.textContent = lastMsg || (schemeText() + (native() ? ' | ' + native() : ''));
+              statusEls.push(msgEl);
               const cb = box.querySelector('.td-mel-on'), row = box.querySelector('.td-mel-row'),
                     sel = box.querySelector('.td-mel-sel'), pl = box.querySelector('.td-mel-play');
               NAMES.forEach((t, i) => { const o = document.createElement('option'); o.value = String(i + 1); o.textContent = t; sel.appendChild(o); });
